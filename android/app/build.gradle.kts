@@ -36,6 +36,7 @@ android {
 
 dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+    implementation("com.quickbirdstudios:opencv:4.5.3.0")
 }
 
 flutter {

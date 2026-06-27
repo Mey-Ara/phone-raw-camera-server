@@ -29,6 +29,13 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.*
+import org.opencv.android.OpenCVLoader
+import org.opencv.android.Utils
+import org.opencv.core.*
+import org.opencv.imgproc.Imgproc
+import java.io.ByteArrayInputStream
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.phoneraw.app/camera"
@@ -38,6 +45,7 @@ class MainActivity : FlutterActivity() {
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
+    private var jpegImageReader: ImageReader? = null
     private var backgroundHandler: Handler? = null
     private var backgroundThread: HandlerThread? = null
     private var cameraCharacteristics: CameraCharacteristics? = null
@@ -47,6 +55,11 @@ class MainActivity : FlutterActivity() {
     private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
     private var previewSurface: Surface? = null
     
+    // Manual Control
+    private var manualExposure = false
+    private var manualIso = 100
+    private var exposureTimeNs = 10_000_000L // 10ms default
+
     private val mainScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     data class CameraInfo(
@@ -135,6 +148,19 @@ class MainActivity : FlutterActivity() {
                         result.success(mapOf("isSupported" to false, "message" to "No camera selected"))
                     }
                 }
+                "analyzeChart" -> {
+                    val rows = call.argument<Int>("rows") ?: 10
+                    val cols = call.argument<Int>("cols") ?: 14
+                    
+                    mainScope.launch {
+                        try {
+                            val analysisResult = analyzeColorChart(rows, cols)
+                            result.success(analysisResult)
+                        } catch (e: Exception) {
+                            result.error("ANALYSIS_ERROR", e.message, null)
+                        }
+                    }
+                }
                 "setKeepScreenOn" -> {
                     val keepOn = call.argument<Boolean>("keepOn") ?: false
                     runOnUiThread {
@@ -146,8 +172,48 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
                 }
+                "setExposure" -> {
+                    try {
+                        val iso = call.argument<Int>("iso")
+                        val sec = call.argument<Double>("sec")
+                        
+                        if (iso != null && sec != null) {
+                            manualExposure = true
+                            manualIso = iso
+                            exposureTimeNs = (sec * 1_000_000_000).toLong()
+                            
+                            // Apply immediately if preview is running
+                            if (captureSession != null) {
+                                backgroundHandler?.post {
+                                    startRepeatingPreview(captureSession!!)
+                                }
+                            }
+                            result.success(true)
+                        } else {
+                            result.error("INVALID_ARGS", "iso or sec missing", null)
+                        }
+                    } catch (e: Exception) {
+                        result.error("ERROR", e.message, null)
+                    }
+                }
+                "setAutoExposure" -> {
+                    manualExposure = false
+                    // Apply immediately
+                    if (captureSession != null) {
+                        backgroundHandler?.post {
+                            startRepeatingPreview(captureSession!!)
+                        }
+                    }
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
+        }
+        
+        if (!OpenCVLoader.initDebug()) {
+            Log.e(TAG, "OpenCV initialization failed!")
+        } else {
+            Log.d(TAG, "OpenCV initialized successfully")
         }
     }
     
@@ -260,9 +326,11 @@ class MainActivity : FlutterActivity() {
             
             val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)
-            val previewSize = previewSizes?.find { it.width <= 1920 && it.height <= 1080 }
+            // Optimize for 720p to reduce heat/battery (was 1080p)
+            val previewSize = previewSizes?.find { it.width <= 1280 && it.height <= 720 }
+                ?: previewSizes?.find { it.width <= 1920 && it.height <= 1080 }
                 ?: previewSizes?.firstOrNull()
-                ?: Size(1920, 1080)
+                ?: Size(1280, 720)
             
             // Create texture for Flutter
             textureEntry = flutterEngine.renderer.createSurfaceTexture()
@@ -275,23 +343,27 @@ class MainActivity : FlutterActivity() {
             if (cam?.rawSupported == true) {
                 // FORCE MAXIMUM RAW SIZE
                 val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
-                // Sort by area (width * height) descending to get largest
                 val maxRawSize = rawSizes?.maxByOrNull { it.width * it.height }
                 
                 if (maxRawSize != null) {
-                    // Close existing reader if any
                     imageReader?.close()
-                    
-                    // Create new reader with MAX resolution
-                    // Max images = 3 to allow a bit of buffering
                     imageReader = ImageReader.newInstance(
-                        maxRawSize.width,
-                        maxRawSize.height,
-                        ImageFormat.RAW_SENSOR,
-                        3
+                        maxRawSize.width, maxRawSize.height, ImageFormat.RAW_SENSOR, 3
                     )
                     Log.d(TAG, "Created RAW ImageReader: ${maxRawSize.width}x${maxRawSize.height}")
                 }
+            }
+            
+            // Create JPEG ImageReader for Analysis
+            val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)
+            val maxJpegSize = jpegSizes?.maxByOrNull { it.width * it.height } // or strict 1080p for speed
+            // Use ~12MP or max for good detail
+            if (maxJpegSize != null) {
+                jpegImageReader?.close()
+                jpegImageReader = ImageReader.newInstance(
+                    maxJpegSize.width, maxJpegSize.height, ImageFormat.JPEG, 2
+                )
+                Log.d(TAG, "Created JPEG ImageReader: ${maxJpegSize.width}x${maxJpegSize.height}")
             }
             
             cameraManager?.openCamera(cameraId, object : CameraDevice.StateCallback() {
@@ -327,6 +399,7 @@ class MainActivity : FlutterActivity() {
             
             previewSurface?.let { outputs.add(OutputConfiguration(it)) }
             imageReader?.surface?.let { outputs.add(OutputConfiguration(it)) }
+            jpegImageReader?.surface?.let { outputs.add(OutputConfiguration(it)) }
             
             val sessionConfig = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
@@ -357,7 +430,21 @@ class MainActivity : FlutterActivity() {
             previewSurface?.let { previewBuilder?.addTarget(it) }
             
             previewBuilder?.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            previewBuilder?.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            
+            if (manualExposure) {
+                previewBuilder?.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                previewBuilder?.set(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
+                previewBuilder?.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
+            } else {
+                previewBuilder?.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }
+            
+            // Limit FPS to reduce heat (Target 20-30fps or similar)
+            // Available ranges depend on device, but we can try to hint
+            // val ranges = cameraCharacteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            // ranges?.find { it.upper <= 30 }?.let { 
+            //    previewBuilder?.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+            // } 
             
             previewBuilder?.build()?.let {
                 session.setRepeatingRequest(it, null, backgroundHandler)
@@ -404,7 +491,14 @@ class MainActivity : FlutterActivity() {
                 
                 // Ensure the same settings as preview
                 captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                
+                if (manualExposure) {
+                    captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    captureBuilder.set(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
+                    captureBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
+                } else {
+                    captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                }
                 
                 // Orientation
                 val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -547,6 +641,158 @@ class MainActivity : FlutterActivity() {
         }
         
         return outputStream.toByteArray()
+    }
+
+    private suspend fun analyzeColorChart(rows: Int, cols: Int): List<Map<String, Any>> = withContext(Dispatchers.IO) {
+        // 1. Capture High-Res JPEG for analysis
+        val jpegBytes = captureJpegImage()
+        
+        // 2. Convert to Bitmap then Mat
+        val bitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+            ?: throw Exception("Failed to decode JPEG")
+            
+        val mat = Mat()
+        Utils.bitmapToMat(bitmap, mat)
+        
+        // 3. Image Processing to find Chart
+        val gray = Mat()
+        Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
+        Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
+        
+        val edges = Mat()
+        Imgproc.Canny(gray, edges, 50.0, 150.0)
+        
+        val contours = ArrayList<MatOfPoint>()
+        val hierarchy = Mat()
+        Imgproc.findContours(edges, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+        
+        // Find largest quad
+        var maxArea = 0.0
+        var bestApprox: MatOfPoint2f? = null
+        
+        for (contour in contours) {
+            val area = Imgproc.contourArea(contour)
+            if (area > 1000) { // arbitrary min size
+                val peri = Imgproc.arcLength(MatOfPoint2f(*contour.toArray()), true)
+                val approx = MatOfPoint2f()
+                Imgproc.approxPolyDP(MatOfPoint2f(*contour.toArray()), approx, 0.02 * peri, true)
+                
+                if (approx.total() == 4L && area > maxArea) {
+                    maxArea = area
+                    bestApprox = approx
+                }
+            }
+        }
+        
+        if (bestApprox == null) throw Exception("Could not find color chart")
+        
+        // 4. Perspective Transform
+        // Sort corners: TL, TR, BR, BL
+        val points = bestApprox.toArray().toList().sortedBy { it.y }
+        val top = points.take(2).sortedBy { it.x }
+        val bottom = points.takeLast(2).sortedBy { it.x }
+        val sortedPoints = listOf(top[0], top[1], bottom[1], bottom[0])
+        
+        val srcMat = MatOfPoint2f(*sortedPoints.toTypedArray())
+        val width = 1000.0
+        val height = 1000.0 // Square-ish normaliztion for sampling
+        val dstMat = MatOfPoint2f(
+            Point(0.0, 0.0),
+            Point(width, 0.0),
+            Point(width, height),
+            Point(0.0, height)
+        )
+        
+        val perspective = Imgproc.getPerspectiveTransform(srcMat, dstMat)
+        val warped = Mat()
+        Imgproc.warpPerspective(mat, warped, perspective, Size(width, height))
+        
+        // 5. Sample Grid
+        val results = mutableListOf<Map<String, Any>>()
+        val cellW = width / cols
+        val cellH = height / rows
+        
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                // Sample center 50% of the cell to avoid borders
+                val x = (c * cellW) + (cellW * 0.25)
+                val y = (r * cellH) + (cellH * 0.25)
+                val w = cellW * 0.5
+                val h = cellH * 0.5
+                
+                val roi = warped.submat(Rect(x.toInt(), y.toInt(), w.toInt(), h.toInt()))
+                val mean = Core.mean(roi) // RGBA
+                
+                results.add(mapOf(
+                    "row" to r,
+                    "col" to c,
+                    "r" to mean.`val`[0],
+                    "g" to mean.`val`[1],
+                    "b" to mean.`val`[2]
+                ))
+            }
+        }
+        
+        return@withContext results
+    }
+
+    private suspend fun captureJpegImage(): ByteArray = suspendCoroutine { continuation ->
+        try {
+            val camera = cameraDevice ?: throw Exception("Camera not open")
+            val session = captureSession ?: throw Exception("Session closed")
+            val reader = jpegImageReader ?: throw Exception("JPEG Reader not init")
+            
+            // Do NOT stop preview
+            
+            val captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            captureBuilder.addTarget(reader.surface)
+            captureBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            
+            if (manualExposure) {
+                captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                captureBuilder.set(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
+                captureBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
+            } else {
+                captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }
+            
+            // Orientation
+            val characteristics = cameraCharacteristics!!
+            val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            captureBuilder.set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+            
+            var hasResumed = false
+            
+            reader.setOnImageAvailableListener({ imgReader ->
+                if (hasResumed) return@setOnImageAvailableListener
+                try {
+                    val image = imgReader.acquireLatestImage()
+                    if (image != null) {
+                        val buffer = image.planes[0].buffer
+                        val bytes = ByteArray(buffer.remaining())
+                        buffer.get(bytes)
+                        image.close()
+                        
+                        hasResumed = true
+                        continuation.resume(bytes)
+                    }
+                } catch(e: Exception) {
+                    if (!hasResumed) { hasResumed = true; continuation.resumeWithException(e) }
+                }
+            }, backgroundHandler)
+            
+            session.capture(captureBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
+                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                     if (!hasResumed) {
+                         hasResumed = true
+                         continuation.resumeWithException(Exception("JPEG Capture Failed"))
+                     }
+                 }
+            }, backgroundHandler)
+            
+        } catch(e: Exception) {
+            continuation.resumeWithException(e)
+        }
     }
 
     override fun onDestroy() {

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import 'package:shelf/shelf.dart';
@@ -22,8 +23,10 @@ class CameraServer {
     // Capture RAW photo
     router.get('/shoot', (Request request) async {
       try {
-        final Uint8List? dngBytes = await _platform.invokeMethod<Uint8List>('captureRaw');
-        
+        final Uint8List? dngBytes = await _platform.invokeMethod<Uint8List>(
+          'captureRaw',
+        );
+
         if (dngBytes == null) {
           return Response.internalServerError(body: 'Failed to capture image');
         }
@@ -37,6 +40,39 @@ class CameraServer {
         );
       } catch (e) {
         return Response.internalServerError(body: 'Capture failed: $e');
+      }
+    });
+
+    // Analyze Color Chart
+    router.get('/analyze', (Request request) async {
+      try {
+        final rows =
+            int.tryParse(request.url.queryParameters['rows'] ?? '10') ?? 10;
+        final cols =
+            int.tryParse(request.url.queryParameters['cols'] ?? '14') ?? 14;
+
+        final List<dynamic>? results = await _platform.invokeMethod(
+          'analyzeChart',
+          {'rows': rows, 'cols': cols},
+        );
+
+        if (results == null) {
+          return Response.internalServerError(
+            body: 'Analysis failed (null result)',
+          );
+        }
+
+        // Convert to simple JSON string manually or use jsonEncode (need dart:convert)
+        // Since we didn't import dart:convert, a simple toString fallback or adding import is better.
+        // Let's rely on standard toString for now, or assume user adds imports.
+        // Wait, standard dart:convert is best.
+
+        return Response.ok(
+          jsonEncode(results),
+          headers: {'content-type': 'application/json'},
+        );
+      } catch (e) {
+        return Response.internalServerError(body: 'Analysis error: $e');
       }
     });
 
@@ -61,7 +97,9 @@ class CameraServer {
         .addHandler(router.call);
 
     _server = await shelf_io.serve(handler, InternetAddress.anyIPv4, port);
-    print('Server running at http://${_server!.address.address}:${_server!.port}');
+    print(
+      'Server running at http://${_server!.address.address}:${_server!.port}',
+    );
   }
 
   void stop() {

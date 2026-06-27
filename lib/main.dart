@@ -57,6 +57,11 @@ class _HomePageState extends State<HomePage> {
   // Screen wakelock
   bool _keepScreenOn = true; // Default ON
 
+  // Manual Exposure
+  bool _manualExposure = false;
+  double _iso = 100;
+  double _exposureSec = 0.01; // 1/100s
+
   @override
   void initState() {
     super.initState();
@@ -200,6 +205,21 @@ class _HomePageState extends State<HomePage> {
       });
     } catch (e) {
       print('Error setting keep screen on: $e');
+    }
+  }
+
+  Future<void> _updateExposure() async {
+    try {
+      if (_manualExposure) {
+        await platform.invokeMethod('setExposure', {
+          'iso': _iso.toInt(),
+          'sec': _exposureSec,
+        });
+      } else {
+        await platform.invokeMethod('setAutoExposure');
+      }
+    } catch (e) {
+      print('Error setting exposure: $e');
     }
   }
 
@@ -406,6 +426,98 @@ class _HomePageState extends State<HomePage> {
                       ],
                     ),
 
+                    const SizedBox(height: 16),
+                    // Manual Exposure Section
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.grey[900],
+                        borderRadius: BorderRadius.circular(8),
+                        border: _manualExposure
+                            ? Border.all(color: Colors.amber)
+                            : null,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              const Text(
+                                'Manual Exposure',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              Switch(
+                                value: _manualExposure,
+                                activeColor: Colors.amber,
+                                onChanged: (val) {
+                                  setState(() => _manualExposure = val);
+                                  _updateExposure();
+                                },
+                              ),
+                            ],
+                          ),
+                          if (_manualExposure) ...[
+                            const SizedBox(height: 8),
+                            // ISO Slider
+                            Row(
+                              children: [
+                                SizedBox(
+                                  width: 40,
+                                  child: Text(
+                                    'ISO\n${_iso.toInt()}',
+                                    style: const TextStyle(fontSize: 10),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Slider(
+                                    value: _iso,
+                                    min: 50,
+                                    max: 3200,
+                                    divisions: 63,
+                                    activeColor: Colors.amber,
+                                    label: _iso.toInt().toString(),
+                                    onChanged: (val) {
+                                      setState(() => _iso = val);
+                                      _updateExposure();
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                            // Shutter Speed Slider
+                            Row(
+                              children: [
+                                SizedBox(
+                                  width: 40,
+                                  child: Text(
+                                    'Time\n1/${(1 / _exposureSec).round()}',
+                                    style: const TextStyle(fontSize: 10),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Slider(
+                                    value: _exposureSec,
+                                    min: 0.0001, // 1/10000s
+                                    max: 0.5, // 0.5s
+                                    divisions: 100,
+                                    activeColor: Colors.amber,
+                                    label: '1/${(1 / _exposureSec).round()}',
+                                    onChanged: (val) {
+                                      setState(() => _exposureSec = val);
+                                      _updateExposure();
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                     const Divider(color: Colors.grey, height: 16),
 
                     // URL
